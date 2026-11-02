@@ -37,8 +37,30 @@ class ScraperImageSafetyTests(unittest.TestCase):
                 "https://img.chadsflooring.bz/products/x375-015-1791589213355.png.webp",
                 "https://img.chadsflooring.bz/products/x325-015-1791589213355.png.webp",
                 "https://img.chadsflooring.bz/products/x300-015-1791589213355.png.webp",
+                "https://img.chadsflooring.bz/products/x375-015-1791589213355.webp",
             ],
         )
+
+    def test_original_url_is_final_fallback_after_size_variants(self):
+        scraper = RogersRoofingScraper()
+        variants = scraper._get_image_url_variants(
+            "x375-product.jpg.webp",
+            "/products/",
+        )
+
+        self.assertGreater(len(variants), 1)
+        self.assertIn("https://img.chadsflooring.bz/products/x375-product.jpg.webp", variants)
+        self.assertIn("x950-product.jpg.webp", variants[0])
+        self.assertEqual(variants[-1], "https://img.chadsflooring.bz/products/x375-product.webp")
+
+    def test_sizeless_source_tries_original_first_then_quality_guesses(self):
+        scraper = RogersRoofingScraper()
+        variants = scraper._get_image_url_variants("AW4A5015.webp", "/products/")
+
+        self.assertEqual(variants[0], "https://img.chadsflooring.bz/products/AW4A5015.webp")
+        self.assertIn("x950-AW4A5015.webp", variants[1])
+        self.assertIn("AW4A5015.jpg.webp", variants[-2])
+        self.assertIn("AW4A5015.png.webp", variants[-1])
 
     def test_products_path_uses_image_cdn(self):
         scraper = RogersRoofingScraper()
@@ -75,11 +97,90 @@ class ScraperImageSafetyTests(unittest.TestCase):
 
 
 class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_skips_to_original_after_two_variant_404s(self):
+        class Response:
+            def __init__(self, status_code, content_type, content=b""):
+                self.status_code = status_code
+                self.is_success = status_code == 200
+                self.headers = {"Content-Type": content_type}
+                self.content = content
+
+        class FakeClient:
+            def __init__(self):
+                self.responses = [
+                    Response(404, "text/html"),
+                    Response(404, "text/html"),
+                    Response(200, "image/webp", b"x" * 900),
+                ]
+                self.requested = []
+
+            async def get(self, url):
+                self.requested.append(url)
+                return self.responses.pop(0)
+
+        original = "https://img.chadsflooring.bz/products/x250-photo.webp"
+        variants = [
+            "https://img.chadsflooring.bz/products/x950-photo.webp",
+            "https://img.chadsflooring.bz/products/x750-photo.webp",
+            "https://img.chadsflooring.bz/products/x450-photo.webp",
+            original,
+        ]
+        client = FakeClient()
+        image_bytes, chosen_url, error, rate_limited = await _fetch_image_variants(
+            client,
+            variants,
+            original_url=original,
+        )
+
+        self.assertEqual(image_bytes, b"x" * 900)
+        self.assertEqual(chosen_url, original)
+        self.assertIsNone(error)
+        self.assertFalse(rate_limited)
+        self.assertEqual(client.requested, [variants[0], variants[1], original])
+
+    async def test_extension_failsafe_rescues_image_at_same_size(self):
+        class Response:
+            def __init__(self, status_code, content_type, content=b""):
+                self.status_code = status_code
+                self.is_success = status_code == 200
+                self.headers = {"Content-Type": content_type}
+                self.content = content
+
+        class FakeClient:
+            def __init__(self):
+                self.responses = [
+                    Response(404, "text/html"),
+                    Response(404, "text/html"),
+                    Response(404, "text/html"),
+                    Response(200, "image/webp", b"rescued" * 200),
+                ]
+                self.requested = []
+
+            async def get(self, url):
+                self.requested.append(url)
+                return self.responses.pop(0)
+
+        scraper = RogersRoofingScraper()
+        variants = scraper._get_image_url_variants("x250-photo.jpg.webp", "/products/")
+        original = "https://img.chadsflooring.bz/products/x250-photo.jpg.webp"
+        client = FakeClient()
+        image_bytes, chosen_url, error, rate_limited = await _fetch_image_variants(
+            client,
+            variants,
+            original_url=original,
+        )
+
+        self.assertEqual(image_bytes, b"rescued" * 200)
+        self.assertEqual(chosen_url, "https://img.chadsflooring.bz/products/x250-photo.webp")
+        self.assertIsNone(error)
+        self.assertFalse(rate_limited)
+        self.assertEqual(len(client.requested), 4)
+
     async def test_download_continues_after_individual_failures(self):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(35)]
         fetched = []
 
-        async def fake_fetch(_client, variants):
+        async def fake_fetch(_client, variants, original_url=None):
             image_url = variants[0]
             fetched.append(image_url)
             image_index = int(image_url.rsplit("image", 1)[1].split(".", 1)[0])
@@ -105,7 +206,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(200)]
         fetched = []
 
-        async def fake_fetch(_client, variants):
+        async def fake_fetch(_client, variants, original_url=None):
             fetched.append(variants[0])
             return None, None, "404 image not found", False
 
@@ -124,7 +225,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(200)]
         fetched = []
 
-        async def fake_fetch(_client, variants):
+        async def fake_fetch(_client, variants, original_url=None):
             fetched.append(variants[0])
             return None, variants[0], "429", True
 

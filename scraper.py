@@ -146,11 +146,27 @@ IMAGE_SIZE = 450
 IMAGE_SIZE_VARIANTS = [950, 750, 450, 400, 375, 325, 300, 250, 225, 178, 80]
 IMAGE_MIN_SIZE = 300  # Minimum acceptable image size to prevent tiny fallbacks
 IMAGE_DOWNLOAD_BATCH_SIZE = 60
-IMAGE_DOWNLOAD_CONCURRENCY = 12
-IMAGE_FETCH_TIMEOUT = httpx.Timeout(connect=3, read=10, write=10, pool=3)
+IMAGE_DOWNLOAD_CONCURRENCY = 16
+IMAGE_FETCH_TIMEOUT = httpx.Timeout(connect=3, read=8, write=10, pool=3)
 IMAGE_ALL_FAIL_CHECK_COUNT = 75
 RATE_LIMIT_FALLBACK_SECONDS = 300
 SCRAPE_BROWSER_MAX_ATTEMPTS = 2
+
+
+def _image_extension_failsafes(image_url):
+    """Same-size filename variants the CDN may store under a different extension form.
+
+    The CDN sometimes serves ``x375-name.jpg.webp`` and sometimes ``x375-name.webp``.
+    Toggling that form never changes image quality because the size token is untouched.
+    """
+    failsafes = []
+    match = re.search(r'(?i)\.(jpe?g|png)\.webp$', image_url)
+    if match:
+        failsafes.append(image_url[:match.start()] + '.webp')
+    elif image_url.lower().endswith('.webp'):
+        for inner_ext in ('.jpg', '.png'):
+            failsafes.append(image_url[:-len('.webp')] + inner_ext + '.webp')
+    return failsafes
 
 
 def _is_retriable_browser_error(error):
@@ -187,9 +203,19 @@ def _apply_cached_image_references(groups, cached_images):
                 ]
 
 
-async def _fetch_image_variants(client, variants):
+async def _fetch_image_variants(client, variants, original_url=None):
     failures = []
-    for image_url in variants:
+    failsafe_index = None
+    if original_url is not None:
+        try:
+            failsafe_index = variants.index(original_url)
+        except ValueError:
+            failsafe_index = None
+
+    consecutive_404s = 0
+    i = 0
+    while i < len(variants):
+        image_url = variants[i]
         try:
             response = await client.get(image_url)
             content_type = response.headers.get("Content-Type", "").lower()
@@ -197,9 +223,24 @@ async def _fetch_image_variants(client, variants):
                 return None, image_url, f"429 {image_url}", True
             if response.is_success and content_type.startswith("image/") and len(response.content) > 500:
                 return response.content, image_url, None, False
+            if response.status_code == 404:
+                consecutive_404s += 1
+                if (
+                    consecutive_404s >= 2
+                    and failsafe_index is not None
+                    and i < failsafe_index
+                ):
+                    # Generated size variants clearly do not exist; jump to the failsafe tail.
+                    failures.append(f"{response.status_code} {content_type or 'unknown content type'} {image_url}")
+                    i = failsafe_index
+                    continue
+            else:
+                consecutive_404s = 0
             failures.append(f"{response.status_code} {content_type or 'unknown content type'} {image_url}")
         except httpx.RequestError as error:
+            consecutive_404s = 0
             failures.append(f"{type(error).__name__} {image_url}")
+        i += 1
     return None, None, failures[0] if failures else "no usable image variants", False
 
 CATEGORIES = [
@@ -537,13 +578,20 @@ class RogersRoofingScraper:
         if 'x_imgvariantsize' in resolved.lower():
             resolved = re.sub(r'x_imgvariantsize', f'x{size_val}', resolved, flags=re.IGNORECASE)
         elif size is not None:
-            resolved = re.sub(
-                r'(^|/)x\d+-',
-                lambda match: f"{match.group(1)}x{size_val}-",
-                resolved,
-                count=1,
-                flags=re.IGNORECASE,
-            )
+            if re.search(r'(?i)(^|/)x\d+-', resolved):
+                resolved = re.sub(
+                    r'(^|/)x\d+-',
+                    lambda match: f"{match.group(1)}x{size_val}-",
+                    resolved,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            else:
+                # The source filename has no size token; prepend one before the filename
+                # so the CDN's resized derivatives can still be found.
+                slash = resolved.rfind('/')
+                resolved = f"{resolved[:slash + 1]}x{size_val}-{resolved[slash + 1:]}"
+        # When size is None, preserve the original URL unchanged.
 
         if resolved.startswith(('http://', 'https://')):
             parsed = urlparse(resolved)
@@ -568,16 +616,37 @@ class RogersRoofingScraper:
         return f"{IMAGE_CDN_BASE_URL}/{normalized_path}"
     
     def _get_image_url_variants(self, img_val, img_prefix):
-        """Generate a list of image URL variants from largest to smallest, respecting minimum size."""
+        """Ordered URL candidates: quality-first, with original-name and extension failsafes."""
         if not isinstance(img_val, str) or not img_val:
             return []
-        
+
+        original_url = self._resolve_image_url(img_val, img_prefix, size=None)
+        has_size_token = bool(re.search(r'(?i)(?:^|/)x\d+-', img_val.strip()))
+
         variants = []
-        for size in IMAGE_SIZE_VARIANTS:
-            if size >= IMAGE_MIN_SIZE:  # Only include sizes >= minimum
-                url = self._resolve_image_url(img_val, img_prefix, size)
-                if url:
-                    variants.append(url)
+        if has_size_token:
+            # The source names a concrete file size; the CDN usually generates larger
+            # derivatives, so try high quality first and keep the original as fallback.
+            for size in IMAGE_SIZE_VARIANTS:
+                if size >= IMAGE_MIN_SIZE:
+                    url = self._resolve_image_url(img_val, img_prefix, size)
+                    if url:
+                        variants.append(url)
+            if original_url:
+                variants.append(original_url)
+        else:
+            # No size token: the source URL is authoritative, so try it first, then
+            # guess high-quality size variants in case the CDN only stores resized files.
+            if original_url:
+                variants.append(original_url)
+            for size in IMAGE_SIZE_VARIANTS:
+                if size >= IMAGE_MIN_SIZE:
+                    url = self._resolve_image_url(img_val, img_prefix, size)
+                    if url:
+                        variants.append(url)
+
+        if original_url:
+            variants.extend(_image_extension_failsafes(original_url))
         return list(dict.fromkeys(variants))
 
     async def _download_images(self, page, groups, img_prefix):
@@ -669,12 +738,22 @@ class RogersRoofingScraper:
                 for i in range(0, total, IMAGE_DOWNLOAD_BATCH_SIZE):
                     batch = items[i:i + IMAGE_DOWNLOAD_BATCH_SIZE]
 
-                    async def fetch_one(variants):
+                    async def fetch_one(variants, original_url):
                         async with semaphore:
-                            return await _fetch_image_variants(client, variants)
+                            return await _fetch_image_variants(
+                                client,
+                                variants,
+                                original_url=original_url,
+                            )
 
                     results = await asyncio.gather(
-                        *(fetch_one(variants) for _, (variants, _, _) in batch),
+                        *(
+                            fetch_one(
+                                variants,
+                                self._resolve_image_url(img_template, img_prefix, size=None),
+                            )
+                            for img_template, (variants, _, _) in batch
+                        ),
                         return_exceptions=True,
                     )
 
