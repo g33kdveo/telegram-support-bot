@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import tempfile
@@ -325,6 +326,48 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(os.path.exists(cooldown_path))
 
         fetch.assert_awaited_once()
+
+    async def test_repeated_429s_reduce_concurrency_and_end_the_image_pass(self):
+        groups = [{"imgs": {"main": f"x750-limited{index}.webp"}} for index in range(100)]
+        fetched = []
+        batch_max_concurrency = {}
+        active_requests = 0
+        real_sleep = asyncio.sleep
+
+        async def fake_fetch(_client, variants, original_url=None):
+            nonlocal active_requests
+            batch_index = len(fetched) // IMAGE_DOWNLOAD_BATCH_SIZE
+            active_requests += 1
+            batch_max_concurrency[batch_index] = max(
+                batch_max_concurrency.get(batch_index, 0), active_requests
+            )
+            fetched.append(variants[0])
+            await real_sleep(0)
+            active_requests -= 1
+            return None, variants[0], "429", True, None
+
+        scraper = RogersRoofingScraper()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            cooldown_path = os.path.join(temp_dir, "image_rate_limit.json")
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper.IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS", 0), patch(
+                "scraper._fetch_image_variants", side_effect=fake_fetch
+            ), patch("scraper.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                await scraper._download_images(None, groups, "/products/")
+
+            with open(cooldown_path, "r", encoding="utf-8") as state_file:
+                cooldown_state = json.load(state_file)
+
+        self.assertEqual(len(fetched), 3 * IMAGE_DOWNLOAD_BATCH_SIZE)
+        self.assertEqual(batch_max_concurrency, {0: 10, 1: 5, 2: 2})
+        self.assertEqual(
+            [call.args[0] for call in sleep.await_args_list],
+            [300, 600],
+        )
+        self.assertEqual(cooldown_state["max_concurrency"], 1)
 
     async def test_downloaded_images_persist_and_are_reused(self):
         group = [{"imgs": {"main": "x750-persistent-image.webp"}}]

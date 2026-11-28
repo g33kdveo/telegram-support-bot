@@ -174,6 +174,7 @@ IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS = 0.25
 IMAGE_FETCH_TIMEOUT = httpx.Timeout(connect=3, read=8, write=10, pool=3)
 IMAGE_ALL_FAIL_CHECK_COUNT = 75
 RATE_LIMIT_FALLBACK_SECONDS = 300
+MAX_IMAGE_RATE_LIMITS_PER_RUN = 3
 SCRAPE_BROWSER_MAX_ATTEMPTS = 2
 
 
@@ -743,8 +744,11 @@ class RogersRoofingScraper:
             failed = 0
             total = len(items)
             start_time = time.time()
+            paused_seconds = 0.0
             rate_limited = False
             consecutive_rate_limits = 0
+            rate_limit_events = 0
+            download_concurrency = IMAGE_DOWNLOAD_CONCURRENCY
             first_failure = None
 
             headers = {
@@ -771,12 +775,20 @@ class RogersRoofingScraper:
                 consecutive_rate_limits = max(
                     0, int(cooldown_state.get("consecutive_rate_limits", 0))
                 )
+                download_concurrency = max(
+                    1,
+                    min(
+                        IMAGE_DOWNLOAD_CONCURRENCY,
+                        int(cooldown_state.get("max_concurrency", IMAGE_DOWNLOAD_CONCURRENCY)),
+                    ),
+                )
             except FileNotFoundError:
                 cooldown_until = 0
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
                 print(f"⚠️ Could not load image rate-limit state: {error}")
                 cooldown_until = 0
                 consecutive_rate_limits = 0
+                download_concurrency = IMAGE_DOWNLOAD_CONCURRENCY
 
             cooldown_remaining = cooldown_until - time.time()
             if cooldown_remaining > 0:
@@ -785,8 +797,11 @@ class RogersRoofingScraper:
                     "waiting before resuming uncached images."
                 )
                 await asyncio.sleep(cooldown_remaining)
+                paused_seconds += cooldown_remaining
+            else:
+                consecutive_rate_limits = 0
 
-            semaphore = asyncio.Semaphore(IMAGE_DOWNLOAD_CONCURRENCY)
+            semaphore = asyncio.Semaphore(download_concurrency)
             if not rate_limited:
                 async with httpx.AsyncClient(
                     headers=headers,
@@ -845,7 +860,10 @@ class RogersRoofingScraper:
                                         )
 
                         processed = min(i + len(batch), total)
-                        elapsed = time.time() - start_time
+                        elapsed = max(
+                            0.001,
+                            time.time() - start_time - paused_seconds,
+                        )
                         rate = processed / elapsed if elapsed > 0 else 0
                         remaining = (total - processed) / rate if rate > 0 else 0
                         print(
@@ -855,7 +873,10 @@ class RogersRoofingScraper:
                         if first_failure:
                             print(f"  First image request failure: {first_failure}")
                         if rate_limited:
+                            rate_limit_events += 1
                             consecutive_rate_limits += 1
+                            download_concurrency = max(1, download_concurrency // 2)
+                            semaphore = asyncio.Semaphore(download_concurrency)
                             fallback_delay = min(
                                 RATE_LIMIT_FALLBACK_SECONDS
                                 * (2 ** (consecutive_rate_limits - 1)),
@@ -869,18 +890,27 @@ class RogersRoofingScraper:
                                         {
                                             "retry_after_until": time.time() + retry_delay,
                                             "consecutive_rate_limits": consecutive_rate_limits,
+                                            "max_concurrency": download_concurrency,
                                         },
                                         state_file,
                                     )
                             except OSError as error:
                                 print(f"⚠️ Could not save image rate-limit state: {error}")
+                            if rate_limit_events >= MAX_IMAGE_RATE_LIMITS_PER_RUN:
+                                print(
+                                    f"  Repeated image rate limits; saved a {retry_delay:.0f}s "
+                                    "cooldown and ending this image pass."
+                                )
+                                break
                             print(
                                 f"  Image source returned HTTP 429; pausing requests for "
-                                f"{retry_delay:.0f}s before continuing."
+                                f"{retry_delay:.0f}s and reducing concurrency to "
+                                f"{download_concurrency}."
                             )
                             if processed >= total:
                                 break
                             await asyncio.sleep(retry_delay)
+                            paused_seconds += retry_delay
                             rate_limited = False
                             continue
                         consecutive_rate_limits = 0
