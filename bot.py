@@ -63,13 +63,20 @@ if not WEBAPP_URL and os.getenv("RAILWAY_PUBLIC_DOMAIN"):
 REVIEW_CHANNEL_ID = os.getenv("REVIEW_CHANNEL_ID")
 REVIEW_TOPIC_ID = int(os.getenv("REVIEW_TOPIC_ID") or 0)
 DB_FILE = os.getenv("DB_FILE", "bot_database.db")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.abspath(
+    os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(DB_FILE))
+)
 TICKET_TIMEOUT = 24 * 60 * 60
 REFERRAL_CHAT_ID = -1003786439934
 REFERRAL_TOPIC_ID = 575
 RETENTION_DAYS = int(os.getenv("RETENTION_DAYS") or 15)
 DELETE_TIMEOUT = 14 * 24 * 60 * 60
-SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp_settings.json")
-STOCK_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stock_monitor_state.json")
+SETTINGS_FILE = os.path.join(DATA_DIR, "webapp_settings.json")
+LEGACY_SETTINGS_FILE = os.path.join(APP_DIR, "webapp_settings.json")
+STOCK_STATE_FILE = os.path.join(DATA_DIR, "stock_monitor_state.json")
+LEGACY_STOCK_STATE_FILE = os.path.join(APP_DIR, "stock_monitor_state.json")
+PRODUCT_CACHE_FILE = os.path.join(DATA_DIR, "scraped_products.json")
 SESSION_REFRESH_COOLDOWN = 10 * 60
 STOCK_NOTIFICATION_COOLDOWN = 24 * 60 * 60
 MANUAL_STOCK_CHECK_COOLDOWN = 5 * 60
@@ -288,8 +295,16 @@ def _save_webapp_settings():
 
 def _load_webapp_settings():
     try:
-        if os.path.exists(SETTINGS_FILE):
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+        settings_path = next(
+            (
+                path
+                for path in (SETTINGS_FILE, LEGACY_SETTINGS_FILE)
+                if os.path.exists(path)
+            ),
+            None,
+        )
+        if settings_path:
+            with open(settings_path, "r", encoding="utf-8") as f:
                 settings = json.load(f)
             if isinstance(settings, dict):
                 return settings
@@ -573,18 +588,25 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     config = global_config
     keyboard = []
+    is_private_chat = update.effective_chat.type == "private"
+    private_chat_required = False
 
     for item in config.get("menu", []):
         if item.get("visible", True):
             if item.get("type") == "web_app":
+                if not is_private_chat:
+                    private_chat_required = True
+                    continue
                 url = get_webapp_url(update.effective_user.id)
                 if url:
                     keyboard.append([InlineKeyboardButton(item["name"], web_app=WebAppInfo(url=url))])
             else:
                 keyboard.append([InlineKeyboardButton(item["name"], callback_data=item["id"])])
 
-    reply_markup = InlineKeyboardMarkup(keyboard)
     msg = config["texts"]["welcome"]
+    if private_chat_required:
+        msg += "\n\nOpen a private chat with this bot to use the shop."
+    reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
     await update.message.reply_text(msg, reply_markup=reply_markup, parse_mode='HTML')
 
 
@@ -608,6 +630,7 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if item["type"] == "category":
         keyboard = []
+        private_chat_required = False
         for sub in item.get("items", []):
             if sub.get("visible", True):
                 status_icon = ""
@@ -615,15 +638,21 @@ async def handle_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     status_icon = " 🟢" if sub.get("status", True) else " 🔴 (Closed)"
 
                 if sub.get("type") == "web_app":
+                    if update.effective_chat.type != "private":
+                        private_chat_required = True
+                        continue
                     url = get_webapp_url(user.id)
                     if url:
                         keyboard.append([InlineKeyboardButton(f"{sub['name']}{status_icon}", web_app=WebAppInfo(url=url))])
                 else:
                     keyboard.append([InlineKeyboardButton(f"{sub['name']}{status_icon}", callback_data=sub["id"])])
 
-        reply_markup = InlineKeyboardMarkup(keyboard)
+        menu_message = item.get("message", "👇 Choose an option:")
+        if private_chat_required:
+            menu_message += "\n\nOpen a private chat with this bot to use the shop."
+        reply_markup = InlineKeyboardMarkup(keyboard) if keyboard else None
         await query.message.edit_text(
-            item.get("message", "👇 Choose an option:"),
+            menu_message,
             reply_markup=reply_markup
         )
     elif item["type"] == "service":
@@ -1970,6 +1999,9 @@ async def appsettings_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = update.effective_user
     if user.id not in ADMIN_IDS:
         return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Open a private chat with this bot to manage the shop.")
+        return
 
     url = get_webapp_url(user.id, admin_mode=True)
     if not url:
@@ -2201,6 +2233,9 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if db_is_user_banned(user.id):
+        return
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("Open a private chat with this bot to use the shop.")
         return
     url = get_webapp_url(user.id)
 
@@ -2655,7 +2690,8 @@ async def _run_auto_refresh_job(context: ContextTypes.DEFAULT_TYPE, run_id=None)
                 fresh_result['imagePathPrefix'] = "/products/"
 
             try:
-                with open("scraped_products.json", "w", encoding="utf-8") as f:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                with open(PRODUCT_CACHE_FILE, "w", encoding="utf-8") as f:
                     json.dump(fresh_result, f, indent=2)
             except Exception as e:
                 print(f"⚠️ Could not save scraped_products.json: {e}")
@@ -3043,53 +3079,60 @@ async def set_commands(app):
     global SUPPORT_GROUP_ID
     await app.bot.delete_my_commands()
 
-    for admin_id in ADMIN_IDS:
-        try:
-            await app.bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=admin_id))
-        except Exception:
-            pass
-
-    await app.bot.set_my_commands([
+    user_commands = [
         BotCommand("start", "Show the main menu"),
         BotCommand("menu", "Open the Shop"),
         BotCommand("mytickets", "View your active tickets"),
-        BotCommand("stockchanges", "Verify recent stock checks"),
         BotCommand("close", "Close current ticket"),
         BotCommand("review", "Leave a review"),
         BotCommand("refer", "Get your referral code"),
         BotCommand("myreferrals", "Check referral points & code"),
         BotCommand("redeempoints", "Redeem points on an active order"),
         BotCommand("help", "Show available commands")
-    ], scope=BotCommandScopeAllPrivateChats())
+    ]
+    admin_commands = [
+        BotCommand("checkstock", "Run a manual stock check"),
+        BotCommand("stockchanges", "View stock monitor diagnostics"),
+        BotCommand("reply", "Reply to a ticket"),
+        BotCommand("settings", "Edit support menu settings"),
+        BotCommand("appsettings", "Manage the Web App"),
+        BotCommand("status", "Open or close a service"),
+        BotCommand("ticketstatus", "Update ticket status"),
+        BotCommand("ticketinfo", "View ticket details"),
+        BotCommand("done", "Stop replying to a ticket"),
+        BotCommand("cancel", "Cancel an admin action"),
+        BotCommand("block", "Block a user"),
+        BotCommand("unblock", "Unblock a user"),
+        BotCommand("ping", "Ping a ticket user"),
+        BotCommand("listreferrals", "List referral codes"),
+    ]
+    all_commands = user_commands + admin_commands
+    await app.bot.set_my_commands(
+        user_commands,
+        scope=BotCommandScopeAllPrivateChats(),
+    )
+
+    for admin_id in ADMIN_IDS:
+        try:
+            await app.bot.set_my_commands(
+                all_commands,
+                scope=BotCommandScopeChat(chat_id=admin_id),
+            )
+        except Exception as error:
+            print(f"⚠️ Could not register private admin commands for {admin_id}: {error}")
 
     try:
-        await app.bot.set_my_commands([
-            BotCommand("reply", "Reply to a ticket"),
-            BotCommand("settings", "Admin Settings"),
-            BotCommand("appsettings", "Manage Web App"),
-            BotCommand("stockchanges", "Verify recent stock checks"),
-            BotCommand("ticketinfo", "View ticket details"),
-            BotCommand("ticketstatus", "Update ticket status"),
-            BotCommand("block", "Block a user"),
-            BotCommand("unblock", "Unblock a user"),
-            BotCommand("listreferrals", "List all referral codes"),
-            BotCommand("help", "Admin Help")
-        ], scope=BotCommandScopeChatAdministrators(chat_id=SUPPORT_GROUP_ID))
+        await app.bot.set_my_commands(
+            all_commands,
+            scope=BotCommandScopeChatAdministrators(chat_id=SUPPORT_GROUP_ID),
+        )
     except ChatMigrated as e:
         print(f"⚠️ Group upgraded to Supergroup. Updating SUPPORT_GROUP_ID to {e.new_chat_id}")
         SUPPORT_GROUP_ID = e.new_chat_id
-        await app.bot.set_my_commands([
-            BotCommand("reply", "Reply to a ticket"),
-            BotCommand("settings", "Admin Settings"),
-            BotCommand("appsettings", "Manage Web App"),
-            BotCommand("stockchanges", "Verify recent stock checks"),
-            BotCommand("ticketinfo", "View ticket details"),
-            BotCommand("ticketstatus", "Update ticket status"),
-            BotCommand("block", "Block a user"),
-            BotCommand("unblock", "Unblock a user"),
-            BotCommand("listreferrals", "List all referral codes"),
-            BotCommand("help", "Admin Help")
-        ], scope=BotCommandScopeChatAdministrators(chat_id=SUPPORT_GROUP_ID))
+        await app.bot.set_my_commands(
+            all_commands,
+            scope=BotCommandScopeChatAdministrators(chat_id=SUPPORT_GROUP_ID),
+        )
 
 
 async def startup_post_init(app):
@@ -3115,19 +3158,18 @@ async def startup_post_init(app):
 
 
 def _load_initial_cache():
-    import os
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-
-    try:
-        full_path = os.path.join(base_dir, "scraped_products.json")
-        if os.path.exists(full_path):
+    cache_paths = (PRODUCT_CACHE_FILE, os.path.join(APP_DIR, "scraped_products.json"))
+    for full_path in dict.fromkeys(cache_paths):
+        try:
+            if not os.path.exists(full_path):
+                continue
             with open(full_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if data and isinstance(data.get('data'), list) and len(data['data']) > 0:
                 print(f"📦 Loaded {len(data['data'])} groups from scraped_products.json")
                 return {"data": data, "timestamp": time.time(), "last_attempt": 0}
-    except Exception as e:
-        print(f"⚠️ Could not load scraped_products.json: {e}")
+        except Exception as e:
+            print(f"⚠️ Could not load scraped_products.json: {e}")
 
     return {"data": None, "timestamp": 0, "last_attempt": 0}
 
@@ -3369,7 +3411,15 @@ def _fetch_product_image(img_url, cookies=None, user_agent=None):
 
 def _load_shop_update_state():
     try:
-        with open(STOCK_STATE_FILE, "r", encoding="utf-8") as f:
+        state_path = next(
+            (
+                path
+                for path in (STOCK_STATE_FILE, LEGACY_STOCK_STATE_FILE)
+                if os.path.exists(path)
+            ),
+            STOCK_STATE_FILE,
+        )
+        with open(state_path, "r", encoding="utf-8") as f:
             state = json.load(f)
         if not isinstance(state, dict):
             return None, {}
@@ -3382,6 +3432,7 @@ def _load_shop_update_state():
 
 def _save_shop_update_state(snapshot, notification_times):
     try:
+        os.makedirs(DATA_DIR, exist_ok=True)
         with open(STOCK_STATE_FILE, "w", encoding="utf-8") as f:
             json.dump({"snapshot": snapshot, "notification_times": notification_times}, f)
     except OSError as e:
@@ -3656,9 +3707,11 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
                     self.wfile.write(b"Missing ?u= parameter")
                     return
 
-                base_dir = os.path.dirname(os.path.abspath(__file__))
-                cache_dir = os.path.join(base_dir, "cached_images")
-                os.makedirs(cache_dir, exist_ok=True)
+                cache_dirs = (
+                    os.path.join(DATA_DIR, "cached_images"),
+                    os.path.join(APP_DIR, "cached_images"),
+                )
+                os.makedirs(cache_dirs[0], exist_ok=True)
 
                 ct_map = {'webp': 'image/webp', 'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'gif': 'image/gif'}
 
@@ -3671,8 +3724,15 @@ class BotRequestHandler(SimpleHTTPRequestHandler):
                         self.end_headers()
                         self.wfile.write(b"Invalid cache key")
                         return
-                    cache_path = os.path.join(cache_dir, cache_name)
-                    if os.path.exists(cache_path):
+                    cache_path = next(
+                        (
+                            os.path.join(cache_dir, cache_name)
+                            for cache_dir in cache_dirs
+                            if os.path.exists(os.path.join(cache_dir, cache_name))
+                        ),
+                        None,
+                    )
+                    if cache_path:
                         with open(cache_path, 'rb') as cf:
                             img_data = cf.read()
                         ext = cache_name.rsplit('.', 1)[-1].lower() if '.' in cache_name else ''
@@ -3847,6 +3907,7 @@ def main():
         print("⚠️ Warning: ADMIN_IDS is empty. No admins will be able to reply.")
     print(f"📂 Database File Path: {os.path.abspath(DB_FILE)}")
 
+    os.makedirs(DATA_DIR, exist_ok=True)
     if "RAILWAY_ENVIRONMENT" in os.environ and not os.path.isabs(DB_FILE):
         print("⚠️ WARNING: Running on Railway with a relative DB_FILE path. Ensure you have a Volume mounted and DB_FILE points to it, or data will be lost on restart!")
 

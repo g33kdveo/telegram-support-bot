@@ -1,13 +1,14 @@
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from scraper import (
     IMAGE_ALL_FAIL_CHECK_COUNT,
     IMAGE_DOWNLOAD_BATCH_SIZE,
     IMAGE_DOWNLOAD_CONCURRENCY,
     RogersRoofingScraper,
+    _parse_retry_after,
     _apply_cached_image_references,
     _fetch_image_variants,
 )
@@ -16,9 +17,14 @@ from scraper import (
 class ScraperImageSafetyTests(unittest.TestCase):
     def test_image_downloads_run_in_bounded_batches(self):
         self.assertGreater(IMAGE_DOWNLOAD_BATCH_SIZE, 0)
-        self.assertLessEqual(IMAGE_DOWNLOAD_CONCURRENCY, 20)
+        self.assertGreaterEqual(IMAGE_DOWNLOAD_CONCURRENCY, 10)
+        self.assertLessEqual(IMAGE_DOWNLOAD_CONCURRENCY, 12)
         self.assertLessEqual(IMAGE_DOWNLOAD_BATCH_SIZE, 100)
         self.assertGreater(IMAGE_ALL_FAIL_CHECK_COUNT, IMAGE_DOWNLOAD_BATCH_SIZE)
+
+    def test_retry_after_parses_seconds_and_missing_values(self):
+        self.assertEqual(_parse_retry_after("45"), 45)
+        self.assertIsNone(_parse_retry_after(None))
 
     def test_concrete_size_format_generates_larger_variants_and_keeps_source_size(self):
         scraper = RogersRoofingScraper()
@@ -126,7 +132,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             original,
         ]
         client = FakeClient()
-        image_bytes, chosen_url, error, rate_limited = await _fetch_image_variants(
+        image_bytes, chosen_url, error, rate_limited, retry_after = await _fetch_image_variants(
             client,
             variants,
             original_url=original,
@@ -136,6 +142,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chosen_url, original)
         self.assertIsNone(error)
         self.assertFalse(rate_limited)
+        self.assertIsNone(retry_after)
         self.assertEqual(client.requested, [variants[0], variants[1], original])
 
     async def test_extension_failsafe_rescues_image_at_same_size(self):
@@ -164,7 +171,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         variants = scraper._get_image_url_variants("x250-photo.jpg.webp", "/products/")
         original = "https://img.chadsflooring.bz/products/x250-photo.jpg.webp"
         client = FakeClient()
-        image_bytes, chosen_url, error, rate_limited = await _fetch_image_variants(
+        image_bytes, chosen_url, error, rate_limited, retry_after = await _fetch_image_variants(
             client,
             variants,
             original_url=original,
@@ -174,7 +181,28 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chosen_url, "https://img.chadsflooring.bz/products/x250-photo.webp")
         self.assertIsNone(error)
         self.assertFalse(rate_limited)
+        self.assertIsNone(retry_after)
         self.assertEqual(len(client.requested), 4)
+
+    async def test_fetch_image_variants_reports_retry_after(self):
+        class Response:
+            status_code = 429
+            is_success = False
+            headers = {"Content-Type": "text/plain", "Retry-After": "45"}
+            content = b"rate limited"
+
+        class FakeClient:
+            async def get(self, _url):
+                return Response()
+
+        result = await _fetch_image_variants(
+            FakeClient(),
+            ["https://img.chadsflooring.bz/products/limited.webp"],
+        )
+
+        self.assertIsNone(result[0])
+        self.assertTrue(result[3])
+        self.assertEqual(result[4], 45)
 
     async def test_download_continues_after_individual_failures(self):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(35)]
@@ -185,14 +213,16 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             fetched.append(image_url)
             image_index = int(image_url.rsplit("image", 1)[1].split(".", 1)[0])
             if image_index < 3:
-                return None, None, "404 image not found", False
-            return b"image-bytes" * 60, image_url, None, False
+                return None, None, "404 image not found", False, None
+            return b"image-bytes" * 60, image_url, None, False, None
 
         scraper = RogersRoofingScraper()
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            fake_file = os.path.join(temp_dir, "scraper.py")
-            with patch("scraper.os.path.abspath", return_value=fake_file), patch(
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper.IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS", 0), patch(
                 "scraper._fetch_image_variants", side_effect=fake_fetch
             ):
                 await scraper._download_images(None, groups, "/uploads/products/")
@@ -208,37 +238,84 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
 
         async def fake_fetch(_client, variants, original_url=None):
             fetched.append(variants[0])
-            return None, None, "404 image not found", False
+            return None, None, "404 image not found", False, None
 
         scraper = RogersRoofingScraper()
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            fake_file = os.path.join(temp_dir, "scraper.py")
-            with patch("scraper.os.path.abspath", return_value=fake_file), patch(
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper.IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS", 0), patch(
                 "scraper._fetch_image_variants", side_effect=fake_fetch
             ):
                 await scraper._download_images(None, groups, "/uploads/products/")
 
-        self.assertEqual(len(fetched), IMAGE_DOWNLOAD_BATCH_SIZE * 2)
+        expected_count = (
+            (IMAGE_ALL_FAIL_CHECK_COUNT + IMAGE_DOWNLOAD_BATCH_SIZE - 1)
+            // IMAGE_DOWNLOAD_BATCH_SIZE
+            * IMAGE_DOWNLOAD_BATCH_SIZE
+        )
+        self.assertEqual(len(fetched), expected_count)
 
-    async def test_stops_after_image_host_returns_429(self):
+    async def test_stops_and_persists_cooldown_after_image_host_returns_429(self):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(200)]
         fetched = []
 
         async def fake_fetch(_client, variants, original_url=None):
             fetched.append(variants[0])
-            return None, variants[0], "429", True
+            return None, variants[0], "429", True, 45
 
         scraper = RogersRoofingScraper()
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            fake_file = os.path.join(temp_dir, "scraper.py")
-            with patch("scraper.os.path.abspath", return_value=fake_file), patch(
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper.IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS", 0), patch(
                 "scraper._fetch_image_variants", side_effect=fake_fetch
             ):
                 await scraper._download_images(None, groups, "/uploads/products/")
+                first_run_count = len(fetched)
+                await scraper._download_images(None, groups, "/uploads/products/")
+                self.assertTrue(
+                    os.path.isfile(os.path.join(temp_dir, "image_rate_limit.json"))
+                )
 
         self.assertEqual(len(fetched), IMAGE_DOWNLOAD_BATCH_SIZE)
+        self.assertEqual(first_run_count, IMAGE_DOWNLOAD_BATCH_SIZE)
+
+    async def test_downloaded_images_persist_and_are_reused(self):
+        group = [{"imgs": {"main": "x750-persistent-image.webp"}}]
+        fetch = AsyncMock(
+            return_value=(
+                b"image-bytes" * 60,
+                "https://img.chadsflooring.bz/products/x750-persistent-image.webp",
+                None,
+                False,
+                None,
+            )
+        )
+        scraper = RogersRoofingScraper()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper._fetch_image_variants", fetch):
+                await scraper._download_images(None, group, "/products/")
+                self.assertEqual(
+                    len(os.listdir(os.path.join(temp_dir, "cached_images"))), 1
+                )
+                self.assertFalse(
+                    os.path.exists(os.path.join(temp_dir, "image_rate_limit.json"))
+                )
+
+                fresh_group = [{"imgs": {"main": "x750-persistent-image.webp"}}]
+                await scraper._download_images(None, fresh_group, "/products/")
+
+        fetch.assert_awaited_once()
+        self.assertTrue(fresh_group[0]["imgs"]["main"].startswith("__cached__:"))
 
     async def test_fetch_image_variants_rejects_non_image_then_uses_image(self):
         class Response:
@@ -296,7 +373,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
                 return self.responses.pop(0)
 
         client = FakeClient()
-        image_bytes, chosen_url, error, rate_limited = await _fetch_image_variants(
+        image_bytes, chosen_url, error, rate_limited, retry_after = await _fetch_image_variants(
             client,
             candidate_urls,
         )
@@ -305,6 +382,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chosen_url, candidate_urls[1])
         self.assertIsNone(error)
         self.assertFalse(rate_limited)
+        self.assertIsNone(retry_after)
         self.assertEqual(client.requested, candidate_urls[:2])
 
 

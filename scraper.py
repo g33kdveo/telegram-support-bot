@@ -20,12 +20,35 @@ try:
 except ImportError:
     pass
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.getenv("DB_FILE", "bot_database.db")
+DATA_DIR = os.path.abspath(
+    os.getenv("DATA_DIR") or os.path.dirname(os.path.abspath(DB_FILE))
+)
+LEGACY_IMAGE_CACHE_DIR = os.path.join(APP_DIR, "cached_images")
+
 _stored_cookies = []
 _stored_user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 SCRAPER_INSTANCE_ID = uuid.uuid4().hex[:8]
 
 def get_stored_cookies():
     return _stored_cookies, _stored_user_agent
+
+
+def _parse_retry_after(value):
+    try:
+        return max(1.0, float(value))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(
+                1.0,
+                (retry_at - datetime.now(timezone.utc)).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def fetch_authenticated_stock_snapshot(api_key, base_url="https://chadsflooring.bz"):
@@ -145,8 +168,9 @@ IMAGE_PATH_PREFIX = "/products/"
 IMAGE_SIZE = 450
 IMAGE_SIZE_VARIANTS = [950, 750, 450, 400, 375, 325, 300, 250, 225, 178, 80]
 IMAGE_MIN_SIZE = 300  # Minimum acceptable image size to prevent tiny fallbacks
-IMAGE_DOWNLOAD_BATCH_SIZE = 60
-IMAGE_DOWNLOAD_CONCURRENCY = 16
+IMAGE_DOWNLOAD_BATCH_SIZE = 10
+IMAGE_DOWNLOAD_CONCURRENCY = 10
+IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS = 1.0
 IMAGE_FETCH_TIMEOUT = httpx.Timeout(connect=3, read=8, write=10, pool=3)
 IMAGE_ALL_FAIL_CHECK_COUNT = 75
 RATE_LIMIT_FALLBACK_SECONDS = 300
@@ -220,9 +244,10 @@ async def _fetch_image_variants(client, variants, original_url=None):
             response = await client.get(image_url)
             content_type = response.headers.get("Content-Type", "").lower()
             if response.status_code == 429:
-                return None, image_url, f"429 {image_url}", True
+                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                return None, image_url, f"429 {image_url}", True, retry_after
             if response.is_success and content_type.startswith("image/") and len(response.content) > 500:
-                return response.content, image_url, None, False
+                return response.content, image_url, None, False, None
             if response.status_code == 404:
                 consecutive_404s += 1
                 if (
@@ -241,7 +266,7 @@ async def _fetch_image_variants(client, variants, original_url=None):
             consecutive_404s = 0
             failures.append(f"{type(error).__name__} {image_url}")
         i += 1
-    return None, None, failures[0] if failures else "no usable image variants", False
+    return None, None, failures[0] if failures else "no usable image variants", False, None
 
 CATEGORIES = [
     "Accessories", "BYOB", "Carts", "Concentrates",
@@ -650,8 +675,18 @@ class RogersRoofingScraper:
         return list(dict.fromkeys(variants))
 
     async def _download_images(self, page, groups, img_prefix):
-        img_cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cached_images")
+        img_cache_dir = os.path.join(DATA_DIR, "cached_images")
+        cache_dirs = [img_cache_dir]
+        if os.path.abspath(LEGACY_IMAGE_CACHE_DIR) != os.path.abspath(img_cache_dir):
+            cache_dirs.append(LEGACY_IMAGE_CACHE_DIR)
         os.makedirs(img_cache_dir, exist_ok=True)
+
+        def find_cached_image(cache_fname):
+            for cache_dir in cache_dirs:
+                cache_path = os.path.join(cache_dir, cache_fname)
+                if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
+                    return cache_path
+            return None
 
         print(f"\n--- DOWNLOADING IMAGES ---")
 
@@ -696,8 +731,7 @@ class RogersRoofingScraper:
         cached_before = 0
         for img_template, cache_entry in url_map.items():
             cache_fname = cache_entry[1]
-            cache_path = os.path.join(img_cache_dir, cache_fname)
-            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
+            if find_cached_image(cache_fname):
                 cached_before += 1
             else:
                 items.append((img_template, cache_entry))
@@ -710,6 +744,7 @@ class RogersRoofingScraper:
             total = len(items)
             start_time = time.time()
             rate_limited = False
+            consecutive_rate_limits = 0
             first_failure = None
 
             headers = {
@@ -728,75 +763,140 @@ class RogersRoofingScraper:
                         path=cookie.get("path") or "/",
                     )
 
+            cooldown_path = os.path.join(DATA_DIR, "image_rate_limit.json")
+            try:
+                with open(cooldown_path, "r", encoding="utf-8") as state_file:
+                    cooldown_state = json.load(state_file)
+                cooldown_until = float(cooldown_state.get("retry_after_until", 0))
+                consecutive_rate_limits = max(
+                    0, int(cooldown_state.get("consecutive_rate_limits", 0))
+                )
+            except FileNotFoundError:
+                cooldown_until = 0
+            except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                print(f"⚠️ Could not load image rate-limit state: {error}")
+                cooldown_until = 0
+                consecutive_rate_limits = 0
+
+            cooldown_remaining = cooldown_until - time.time()
+            if cooldown_remaining > 0:
+                print(
+                    f"  Image source cooldown active for {cooldown_remaining:.0f}s; "
+                    "deferring uncached images."
+                )
+                rate_limited = True
+
             semaphore = asyncio.Semaphore(IMAGE_DOWNLOAD_CONCURRENCY)
-            async with httpx.AsyncClient(
-                headers=headers,
-                cookies=cookie_jar,
-                timeout=IMAGE_FETCH_TIMEOUT,
-                follow_redirects=True,
-            ) as client:
-                for i in range(0, total, IMAGE_DOWNLOAD_BATCH_SIZE):
-                    batch = items[i:i + IMAGE_DOWNLOAD_BATCH_SIZE]
+            if not rate_limited:
+                async with httpx.AsyncClient(
+                    headers=headers,
+                    cookies=cookie_jar,
+                    timeout=IMAGE_FETCH_TIMEOUT,
+                    follow_redirects=True,
+                ) as client:
+                    for i in range(0, total, IMAGE_DOWNLOAD_BATCH_SIZE):
+                        batch = items[i:i + IMAGE_DOWNLOAD_BATCH_SIZE]
+                        batch_retry_after = None
 
-                    async def fetch_one(variants, original_url):
-                        async with semaphore:
-                            return await _fetch_image_variants(
-                                client,
-                                variants,
-                                original_url=original_url,
-                            )
+                        async def fetch_one(variants, original_url):
+                            async with semaphore:
+                                return await _fetch_image_variants(
+                                    client,
+                                    variants,
+                                    original_url=original_url,
+                                )
 
-                    results = await asyncio.gather(
-                        *(
-                            fetch_one(
-                                variants,
-                                self._resolve_image_url(img_template, img_prefix, size=None),
-                            )
-                            for img_template, (variants, _, _) in batch
-                        ),
-                        return_exceptions=True,
-                    )
-
-                    for (img_template, (_, cache_fname, _)), result in zip(batch, results):
-                        if isinstance(result, Exception):
-                            image_bytes, used_url, error, is_rate_limited = (
-                                None,
-                                None,
-                                f"{type(result).__name__}: {result}",
-                                False,
-                            )
-                        else:
-                            image_bytes, used_url, error, is_rate_limited = result
-
-                        if image_bytes:
-                            with open(os.path.join(img_cache_dir, cache_fname), 'wb') as imgf:
-                                imgf.write(image_bytes)
-                            downloaded += 1
-                        else:
-                            failed += 1
-                            if first_failure is None and error:
-                                first_failure = error
-                            rate_limited = rate_limited or is_rate_limited
-
-                    processed = min(i + len(batch), total)
-                    elapsed = time.time() - start_time
-                    rate = processed / elapsed if elapsed > 0 else 0
-                    remaining = (total - processed) / rate if rate > 0 else 0
-                    print(
-                        f"  Progress: {processed}/{total} ({downloaded} ok, {failed} fail) "
-                        f"~{remaining:.0f}s remaining"
-                    )
-                    if first_failure:
-                        print(f"  First image request failure: {first_failure}")
-                    if rate_limited:
-                        print("  Image source returned HTTP 429; stopping image requests for this scrape.")
-                        break
-                    if downloaded == 0 and processed >= IMAGE_ALL_FAIL_CHECK_COUNT:
-                        print(
-                            f"  No images succeeded in the first {processed}; "
-                            "stopping image requests to avoid a catalog-wide retry storm."
+                        results = await asyncio.gather(
+                            *(
+                                fetch_one(
+                                    variants,
+                                    self._resolve_image_url(img_template, img_prefix, size=None),
+                                )
+                                for img_template, (variants, _, _) in batch
+                            ),
+                            return_exceptions=True,
                         )
-                        break
+
+                        for (img_template, (_, cache_fname, _)), result in zip(batch, results):
+                            if isinstance(result, Exception):
+                                image_bytes, used_url, error, is_rate_limited, retry_after = (
+                                    None,
+                                    None,
+                                    f"{type(result).__name__}: {result}",
+                                    False,
+                                    None,
+                                )
+                            else:
+                                image_bytes, used_url, error, is_rate_limited, retry_after = result
+
+                            if image_bytes:
+                                with open(os.path.join(img_cache_dir, cache_fname), 'wb') as imgf:
+                                    imgf.write(image_bytes)
+                                downloaded += 1
+                            else:
+                                failed += 1
+                                if first_failure is None and error:
+                                    first_failure = error
+                                if is_rate_limited:
+                                    rate_limited = True
+                                    if retry_after is not None:
+                                        batch_retry_after = max(
+                                            batch_retry_after or 0, retry_after
+                                        )
+
+                        processed = min(i + len(batch), total)
+                        elapsed = time.time() - start_time
+                        rate = processed / elapsed if elapsed > 0 else 0
+                        remaining = (total - processed) / rate if rate > 0 else 0
+                        print(
+                            f"  Progress: {processed}/{total} ({downloaded} ok, {failed} fail) "
+                            f"~{remaining:.0f}s remaining"
+                        )
+                        if first_failure:
+                            print(f"  First image request failure: {first_failure}")
+                        if rate_limited:
+                            consecutive_rate_limits += 1
+                            fallback_delay = min(
+                                RATE_LIMIT_FALLBACK_SECONDS
+                                * (2 ** (consecutive_rate_limits - 1)),
+                                1800,
+                            )
+                            retry_delay = max(batch_retry_after or 0, fallback_delay)
+                            try:
+                                os.makedirs(DATA_DIR, exist_ok=True)
+                                with open(cooldown_path, "w", encoding="utf-8") as state_file:
+                                    json.dump(
+                                        {
+                                            "retry_after_until": time.time() + retry_delay,
+                                            "consecutive_rate_limits": consecutive_rate_limits,
+                                        },
+                                        state_file,
+                                    )
+                            except OSError as error:
+                                print(f"⚠️ Could not save image rate-limit state: {error}")
+                            print(
+                                f"  Image source returned HTTP 429; stopping image requests "
+                                f"for this scrape. Next attempt is deferred for at least "
+                                f"{retry_delay:.0f}s."
+                            )
+                            break
+                        consecutive_rate_limits = 0
+                        if downloaded == 0 and processed >= IMAGE_ALL_FAIL_CHECK_COUNT:
+                            print(
+                                f"  No images succeeded in the first {processed}; "
+                                "stopping image requests to avoid a catalog-wide retry storm."
+                            )
+                            break
+                        if processed < total:
+                            await asyncio.sleep(IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS)
+
+            if not rate_limited:
+                try:
+                    os.remove(cooldown_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    print(f"⚠️ Could not clear image rate-limit state: {error}")
 
             self._log(
                 f"Image downloads finished: {downloaded} downloaded, {failed} failed, "
@@ -809,8 +909,7 @@ class RogersRoofingScraper:
 
         cached_images = {}
         for img_template, (_, cache_fname, _) in url_map.items():
-            cache_path = os.path.join(img_cache_dir, cache_fname)
-            if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 500:
+            if find_cached_image(cache_fname):
                 cached_images[img_template] = cache_fname
 
         _apply_cached_image_references(groups, cached_images)
