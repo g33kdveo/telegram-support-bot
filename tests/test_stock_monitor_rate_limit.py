@@ -2,6 +2,8 @@ import asyncio
 from concurrent.futures import Future
 import io
 import json
+import os
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import AsyncMock, Mock, mock_open, patch
@@ -11,6 +13,16 @@ from scraper import RogersRoofingScraper, fetch_authenticated_stock_snapshot
 
 
 class StockMonitorRateLimitTests(unittest.TestCase):
+    def test_catalog_refresh_schedule_survives_restarts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = os.path.join(temp_dir, "catalog_refresh_state.json")
+            with patch.object(bot, "DATA_DIR", temp_dir), patch.object(
+                bot, "CATALOG_REFRESH_STATE_FILE", state_path
+            ):
+                bot._save_catalog_next_run_at(2000)
+                self.assertEqual(bot._load_catalog_next_run_at(), 2000)
+                self.assertEqual(bot._catalog_refresh_delay(now=1500), 500)
+
     def test_monitor_cadence_adapts_to_rate_limit_without_immediate_reset(self):
         previous_interval = bot.STOCK_MONITOR_INTERVAL
         bot.STOCK_MONITOR_INTERVAL = 60
@@ -399,7 +411,8 @@ class ScrapeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             job_queue = FakeJobQueue()
 
         context = FakeContext()
-        bot._schedule_next_full_scrape(context, 1800)
+        with patch.object(bot, "_save_catalog_next_run_at"):
+            bot._schedule_next_full_scrape(context, 1800)
 
         self.assertEqual(context.job_queue.scheduled[0], bot.auto_refresh_job)
         self.assertEqual(context.job_queue.scheduled[1]["when"], 1800)
@@ -424,7 +437,9 @@ class ScrapeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         context = FakeContext()
         login_dm_at = 1000
         now = 1200
-        with patch("bot.time.time", return_value=now):
+        with patch("bot.time.time", return_value=now), patch.object(
+            bot, "_save_catalog_next_run_at"
+        ):
             bot._schedule_next_full_scrape(
                 context,
                 bot.FULL_CATALOG_INTERVAL,
@@ -567,8 +582,12 @@ class NotificationBaselineTests(unittest.IsolatedAsyncioTestCase):
     async def test_successful_login_notification_is_sent_once_per_run(self):
         previous_sent = bot.LOGIN_NOTIFICATION_SENT
         previous_runs = bot.LOGIN_NOTIFIED_RUNS.copy()
+        previous_results = bot.LOGIN_NOTIFICATION_RESULTS.copy()
+        previous_times = bot.LOGIN_NOTIFICATION_TIMES.copy()
         bot.LOGIN_NOTIFICATION_SENT = False
         bot.LOGIN_NOTIFIED_RUNS.clear()
+        bot.LOGIN_NOTIFICATION_RESULTS.clear()
+        bot.LOGIN_NOTIFICATION_TIMES.clear()
         mock_bot = AsyncMock()
         try:
             await bot.notify_login_success(mock_bot, "run-one")
@@ -579,6 +598,27 @@ class NotificationBaselineTests(unittest.IsolatedAsyncioTestCase):
             bot.LOGIN_NOTIFICATION_SENT = previous_sent
             bot.LOGIN_NOTIFIED_RUNS.clear()
             bot.LOGIN_NOTIFIED_RUNS.update(previous_runs)
+            bot.LOGIN_NOTIFICATION_RESULTS.clear()
+            bot.LOGIN_NOTIFICATION_RESULTS.update(previous_results)
+            bot.LOGIN_NOTIFICATION_TIMES.clear()
+            bot.LOGIN_NOTIFICATION_TIMES.update(previous_times)
+
+    async def test_ambiguous_login_notification_failure_is_not_retried(self):
+        previous_runs = bot.LOGIN_NOTIFIED_RUNS.copy()
+        previous_results = bot.LOGIN_NOTIFICATION_RESULTS.copy()
+        bot.LOGIN_NOTIFIED_RUNS.clear()
+        bot.LOGIN_NOTIFICATION_RESULTS.clear()
+        mock_bot = AsyncMock()
+        mock_bot.send_message.side_effect = TimeoutError("delivery outcome unknown")
+        try:
+            self.assertFalse(await bot.notify_login_success(mock_bot, "run-timeout"))
+            self.assertFalse(await bot.notify_login_success(mock_bot, "run-timeout"))
+            mock_bot.send_message.assert_awaited_once()
+        finally:
+            bot.LOGIN_NOTIFIED_RUNS.clear()
+            bot.LOGIN_NOTIFIED_RUNS.update(previous_runs)
+            bot.LOGIN_NOTIFICATION_RESULTS.clear()
+            bot.LOGIN_NOTIFICATION_RESULTS.update(previous_results)
 
     async def test_monitor_logs_when_no_stock_changes_are_detected(self):
         previous_state = bot.SHOP_UPDATE_STATE
@@ -782,7 +822,7 @@ class FullScrapeRateLimitTests(unittest.IsolatedAsyncioTestCase):
             bot,
             "set_commands",
             new=AsyncMock(side_effect=ConnectionError("Telegram API unavailable")),
-        ) as set_commands:
+        ) as set_commands, patch.object(bot, "_catalog_refresh_delay", return_value=0):
             try:
                 await bot.startup_post_init(app)
                 await bot.startup_post_init(app)
@@ -796,6 +836,33 @@ class FullScrapeRateLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job_kwargs["name"], "startup_product_refresh")
         self.assertEqual(job_kwargs["job_kwargs"]["misfire_grace_time"], 60)
         self.assertEqual(set_commands.await_count, 2)
+
+    async def test_startup_defers_catalog_scrape_until_persisted_deadline(self):
+        class FakeJobQueue:
+            def __init__(self):
+                self.jobs = []
+
+            def run_once(self, callback, **kwargs):
+                self.jobs.append((callback, kwargs))
+
+        class FakeApplication:
+            def __init__(self):
+                self.job_queue = FakeJobQueue()
+
+        app = FakeApplication()
+        was_scheduled = bot.STARTUP_FULL_JOB_SCHEDULED
+        bot.STARTUP_FULL_JOB_SCHEDULED = False
+        try:
+            with patch.object(bot, "_catalog_refresh_delay", return_value=420), patch.object(
+                bot, "set_commands", new=AsyncMock()
+            ):
+                await bot.startup_post_init(app)
+        finally:
+            bot.STARTUP_FULL_JOB_SCHEDULED = was_scheduled
+
+        callback, job_kwargs = app.job_queue.jobs[0]
+        self.assertEqual(callback, bot.auto_refresh_job)
+        self.assertEqual(job_kwargs["when"], 420)
 
     def test_scraper_logs_include_instance_source_and_run_ids(self):
         scraper = RogersRoofingScraper(
@@ -848,7 +915,9 @@ class FullScrapeRateLimitTests(unittest.IsolatedAsyncioTestCase):
         bot.STOCK_MONITOR_STARTED = False
         bot.STOCK_MONITOR_RATE_LIMIT_UNTIL = bot.time.time() + 90
         try:
-            with patch.object(bot, "_run_auto_refresh_job", new=AsyncMock(return_value=False)):
+            with patch.object(
+                bot, "_run_auto_refresh_job", new=AsyncMock(return_value=False)
+            ), patch.object(bot, "_save_catalog_next_run_at"):
                 await bot.auto_refresh_job(context)
         finally:
             bot.STOCK_MONITOR_STARTED = previous_monitor_started

@@ -77,6 +77,7 @@ LEGACY_SETTINGS_FILE = os.path.join(APP_DIR, "webapp_settings.json")
 STOCK_STATE_FILE = os.path.join(DATA_DIR, "stock_monitor_state.json")
 LEGACY_STOCK_STATE_FILE = os.path.join(APP_DIR, "stock_monitor_state.json")
 PRODUCT_CACHE_FILE = os.path.join(DATA_DIR, "scraped_products.json")
+CATALOG_REFRESH_STATE_FILE = os.path.join(DATA_DIR, "catalog_refresh_state.json")
 SESSION_REFRESH_COOLDOWN = 10 * 60
 STOCK_NOTIFICATION_COOLDOWN = 24 * 60 * 60
 MANUAL_STOCK_CHECK_COOLDOWN = 5 * 60
@@ -2249,6 +2250,7 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 LOGIN_NOTIFICATION_SENT = False
 LOGIN_NOTIFIED_RUNS = set()
+LOGIN_NOTIFICATION_RESULTS = {}
 STOCK_CHECK_STATE = None
 STOCK_CHECK_IN_PROGRESS = False
 STOCK_MONITOR_AUTH_WARNING_SENT = False
@@ -2505,6 +2507,7 @@ async def auto_refresh_job(context: ContextTypes.DEFAULT_TYPE):
     )
     async with _scrape_slot("full"):
         full_started_at = time.time()
+        _save_catalog_next_run_at(full_started_at + FULL_CATALOG_INTERVAL)
         print(
             f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
             f"source={source} run={run_id}] acquired full-scrape slot"
@@ -2592,6 +2595,7 @@ def _schedule_next_full_scrape(context, delay=FULL_CATALOG_INTERVAL, anchor_time
         return
     scheduled_at = time.time()
     run_at = (anchor_time if anchor_time is not None else scheduled_at) + delay
+    _save_catalog_next_run_at(run_at)
     run_after = max(1.0, run_at - scheduled_at)
     for job in job_queue.get_jobs_by_name("periodic_full_scrape"):
         job.schedule_removal()
@@ -2604,6 +2608,34 @@ def _schedule_next_full_scrape(context, delay=FULL_CATALOG_INTERVAL, anchor_time
         f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} source=full-scheduler] "
         f"next catalog run at {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(run_at))}"
     )
+
+
+def _load_catalog_next_run_at():
+    try:
+        with open(CATALOG_REFRESH_STATE_FILE, "r", encoding="utf-8") as state_file:
+            state = json.load(state_file)
+        if not isinstance(state, dict):
+            raise ValueError("catalog refresh state must be a JSON object")
+        return max(0.0, float(state.get("next_run_at", 0)))
+    except FileNotFoundError:
+        return 0.0
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+        print(f"⚠️ Could not load catalog refresh schedule: {error}")
+        return 0.0
+
+
+def _save_catalog_next_run_at(timestamp):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(CATALOG_REFRESH_STATE_FILE, "w", encoding="utf-8") as state_file:
+            json.dump({"next_run_at": timestamp}, state_file)
+    except OSError as error:
+        print(f"⚠️ Could not save catalog refresh schedule: {error}")
+
+
+def _catalog_refresh_delay(now=None):
+    current_time = time.time() if now is None else now
+    return max(0.0, _load_catalog_next_run_at() - current_time)
 
 
 def _schedule_stock_monitor_resume(context, delay):
@@ -3138,19 +3170,30 @@ async def set_commands(app):
 async def startup_post_init(app):
     global STARTUP_FULL_JOB_SCHEDULED
     if not STARTUP_FULL_JOB_SCHEDULED:
+        delay = _catalog_refresh_delay()
         app.job_queue.run_once(
             auto_refresh_job,
-            when=0,
+            when=delay,
             name="startup_product_refresh",
             job_kwargs={"misfire_grace_time": 60},
         )
         STARTUP_FULL_JOB_SCHEDULED = True
-        print(
-            f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
-            f"source=startup] process started at "
-            f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(BOT_STARTED_AT))}; "
-            "scheduled initial full scrape"
-        )
+        if delay > 0:
+            next_run_at = time.time() + delay
+            print(
+                f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
+                f"source=startup] process started at "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(BOT_STARTED_AT))}; "
+                f"catalog refresh deferred until "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(next_run_at))}"
+            )
+        else:
+            print(
+                f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
+                f"source=startup] process started at "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(BOT_STARTED_AT))}; "
+                "scheduled initial full scrape"
+            )
     try:
         await set_commands(app)
     except Exception as error:
@@ -3611,35 +3654,37 @@ async def notify_shop_updates(
 async def notify_login_success(bot, run_id=None):
     global LOGIN_NOTIFICATION_SENT
     if run_id is not None and run_id in LOGIN_NOTIFIED_RUNS:
-        return True
+        return LOGIN_NOTIFICATION_RESULTS.get(run_id, False)
 
-    for attempt in range(2):
-        try:
-            await bot.send_message(
-                chat_id=PRICE_ADMIN_ID,
-                text="✅ Successful login completed.",
-                parse_mode="HTML",
-            )
-            LOGIN_NOTIFICATION_SENT = True
-            sent_at = time.time()
-            if run_id is not None:
-                LOGIN_NOTIFIED_RUNS.add(run_id)
-                LOGIN_NOTIFICATION_TIMES[run_id] = sent_at
-                print(
-                    f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
-                    f"source=login run={run_id}] successful-login DM sent at "
-                    f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(sent_at))}"
-                )
-            return True
-        except Exception as error:
-            print(
-                f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
-                f"source=login run={run_id or 'unknown'}] DM attempt {attempt + 1}/2 failed: {error}"
-            )
-            if attempt == 0:
-                await asyncio.sleep(2)
+    if run_id is not None:
+        LOGIN_NOTIFIED_RUNS.add(run_id)
+        LOGIN_NOTIFICATION_RESULTS[run_id] = False
 
-    return False
+    try:
+        await bot.send_message(
+            chat_id=PRICE_ADMIN_ID,
+            text="✅ Successful login completed.",
+            parse_mode="HTML",
+        )
+    except Exception as error:
+        print(
+            f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
+            f"source=login run={run_id or 'unknown'}] login succeeded but its "
+            f"single admin DM attempt failed; not retrying to avoid duplicate messages: {error}"
+        )
+        return False
+
+    LOGIN_NOTIFICATION_SENT = True
+    sent_at = time.time()
+    if run_id is not None:
+        LOGIN_NOTIFICATION_RESULTS[run_id] = True
+        LOGIN_NOTIFICATION_TIMES[run_id] = sent_at
+        print(
+            f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
+            f"source=login run={run_id}] successful-login DM sent at "
+            f"{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(sent_at))}"
+        )
+    return True
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):

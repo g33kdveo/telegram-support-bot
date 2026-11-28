@@ -782,9 +782,9 @@ class RogersRoofingScraper:
             if cooldown_remaining > 0:
                 print(
                     f"  Image source cooldown active for {cooldown_remaining:.0f}s; "
-                    "deferring uncached images."
+                    "waiting before resuming uncached images."
                 )
-                rate_limited = True
+                await asyncio.sleep(cooldown_remaining)
 
             semaphore = asyncio.Semaphore(IMAGE_DOWNLOAD_CONCURRENCY)
             if not rate_limited:
@@ -875,11 +875,14 @@ class RogersRoofingScraper:
                             except OSError as error:
                                 print(f"⚠️ Could not save image rate-limit state: {error}")
                             print(
-                                f"  Image source returned HTTP 429; stopping image requests "
-                                f"for this scrape. Next attempt is deferred for at least "
-                                f"{retry_delay:.0f}s."
+                                f"  Image source returned HTTP 429; pausing requests for "
+                                f"{retry_delay:.0f}s before continuing."
                             )
-                            break
+                            if processed >= total:
+                                break
+                            await asyncio.sleep(retry_delay)
+                            rate_limited = False
+                            continue
                         consecutive_rate_limits = 0
                         if downloaded == 0 and processed >= IMAGE_ALL_FAIL_CHECK_COUNT:
                             print(
