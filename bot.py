@@ -2507,7 +2507,6 @@ async def auto_refresh_job(context: ContextTypes.DEFAULT_TYPE):
     )
     async with _scrape_slot("full"):
         full_started_at = time.time()
-        _save_catalog_next_run_at(full_started_at + FULL_CATALOG_INTERVAL)
         print(
             f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "
             f"source={source} run={run_id}] acquired full-scrape slot"
@@ -2595,7 +2594,6 @@ def _schedule_next_full_scrape(context, delay=FULL_CATALOG_INTERVAL, anchor_time
         return
     scheduled_at = time.time()
     run_at = (anchor_time if anchor_time is not None else scheduled_at) + delay
-    _save_catalog_next_run_at(run_at)
     run_after = max(1.0, run_at - scheduled_at)
     for job in job_queue.get_jobs_by_name("periodic_full_scrape"):
         job.schedule_removal()
@@ -2616,6 +2614,8 @@ def _load_catalog_next_run_at():
             state = json.load(state_file)
         if not isinstance(state, dict):
             raise ValueError("catalog refresh state must be a JSON object")
+        if state.get("reason") != "catalog_api_rate_limit":
+            return 0.0
         return max(0.0, float(state.get("next_run_at", 0)))
     except FileNotFoundError:
         return 0.0
@@ -2628,9 +2628,24 @@ def _save_catalog_next_run_at(timestamp):
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(CATALOG_REFRESH_STATE_FILE, "w", encoding="utf-8") as state_file:
-            json.dump({"next_run_at": timestamp}, state_file)
+            json.dump(
+                {
+                    "next_run_at": timestamp,
+                    "reason": "catalog_api_rate_limit",
+                },
+                state_file,
+            )
     except OSError as error:
         print(f"⚠️ Could not save catalog refresh schedule: {error}")
+
+
+def _clear_catalog_rate_limit():
+    try:
+        os.remove(CATALOG_REFRESH_STATE_FILE)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"⚠️ Could not clear catalog rate-limit state: {error}")
 
 
 def _catalog_refresh_delay(now=None):
@@ -2702,6 +2717,7 @@ async def _run_auto_refresh_job(context: ContextTypes.DEFAULT_TYPE, run_id=None)
             retry_after = _stock_api_rate_limit_delay(fresh_result.get("retry_after"))
             STOCK_MONITOR_RATE_LIMIT_UNTIL = time.time() + retry_after
             _adapt_stock_monitor_interval(retry_after)
+            _save_catalog_next_run_at(time.time() + retry_after)
             PRODUCT_CACHE["last_attempt"] = time.time()
             LAST_FULL_SCRAPE_ERROR = f"HTTP 429 (retry after {retry_after:.0f}s)"
             print(
@@ -2712,6 +2728,7 @@ async def _run_auto_refresh_job(context: ContextTypes.DEFAULT_TYPE, run_id=None)
             return False
 
         if fresh_result and isinstance(fresh_result.get('data'), list) and len(fresh_result['data']) > 0:
+            _clear_catalog_rate_limit()
             new_count = len(fresh_result['data'])
             print(
                 f"[scrape instance={BOT_INSTANCE_ID} pid={os.getpid()} "

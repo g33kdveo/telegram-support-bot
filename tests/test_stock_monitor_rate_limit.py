@@ -13,7 +13,7 @@ from scraper import RogersRoofingScraper, fetch_authenticated_stock_snapshot
 
 
 class StockMonitorRateLimitTests(unittest.TestCase):
-    def test_catalog_refresh_schedule_survives_restarts(self):
+    def test_catalog_api_cooldown_survives_restarts_but_ignores_old_schedule_state(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             state_path = os.path.join(temp_dir, "catalog_refresh_state.json")
             with patch.object(bot, "DATA_DIR", temp_dir), patch.object(
@@ -22,6 +22,9 @@ class StockMonitorRateLimitTests(unittest.TestCase):
                 bot._save_catalog_next_run_at(2000)
                 self.assertEqual(bot._load_catalog_next_run_at(), 2000)
                 self.assertEqual(bot._catalog_refresh_delay(now=1500), 500)
+                with open(state_path, "w", encoding="utf-8") as state_file:
+                    json.dump({"next_run_at": 2000}, state_file)
+                self.assertEqual(bot._load_catalog_next_run_at(), 0)
 
     def test_monitor_cadence_adapts_to_rate_limit_without_immediate_reset(self):
         previous_interval = bot.STOCK_MONITOR_INTERVAL
@@ -411,8 +414,7 @@ class ScrapeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             job_queue = FakeJobQueue()
 
         context = FakeContext()
-        with patch.object(bot, "_save_catalog_next_run_at"):
-            bot._schedule_next_full_scrape(context, 1800)
+        bot._schedule_next_full_scrape(context, 1800)
 
         self.assertEqual(context.job_queue.scheduled[0], bot.auto_refresh_job)
         self.assertEqual(context.job_queue.scheduled[1]["when"], 1800)
@@ -437,9 +439,7 @@ class ScrapeCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         context = FakeContext()
         login_dm_at = 1000
         now = 1200
-        with patch("bot.time.time", return_value=now), patch.object(
-            bot, "_save_catalog_next_run_at"
-        ):
+        with patch("bot.time.time", return_value=now):
             bot._schedule_next_full_scrape(
                 context,
                 bot.FULL_CATALOG_INTERVAL,
@@ -917,7 +917,7 @@ class FullScrapeRateLimitTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch.object(
                 bot, "_run_auto_refresh_job", new=AsyncMock(return_value=False)
-            ), patch.object(bot, "_save_catalog_next_run_at"):
+            ):
                 await bot.auto_refresh_job(context)
         finally:
             bot.STOCK_MONITOR_STARTED = previous_monitor_started
