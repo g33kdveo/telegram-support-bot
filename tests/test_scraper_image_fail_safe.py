@@ -19,6 +19,7 @@ class ScraperImageSafetyTests(unittest.TestCase):
         self.assertGreater(IMAGE_DOWNLOAD_BATCH_SIZE, 0)
         self.assertGreaterEqual(IMAGE_DOWNLOAD_CONCURRENCY, 10)
         self.assertLessEqual(IMAGE_DOWNLOAD_CONCURRENCY, 12)
+        self.assertLessEqual(IMAGE_DOWNLOAD_BATCH_SIZE, IMAGE_DOWNLOAD_CONCURRENCY)
         self.assertLessEqual(IMAGE_DOWNLOAD_BATCH_SIZE, 100)
         self.assertGreater(IMAGE_ALL_FAIL_CHECK_COUNT, IMAGE_DOWNLOAD_BATCH_SIZE)
 
