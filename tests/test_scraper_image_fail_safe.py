@@ -20,8 +20,7 @@ from scraper import (
 class ScraperImageSafetyTests(unittest.TestCase):
     def test_image_downloads_run_in_bounded_batches(self):
         self.assertGreater(IMAGE_DOWNLOAD_BATCH_SIZE, 0)
-        self.assertGreaterEqual(IMAGE_DOWNLOAD_CONCURRENCY, 9)
-        self.assertLessEqual(IMAGE_DOWNLOAD_CONCURRENCY, 10)
+        self.assertEqual(IMAGE_DOWNLOAD_CONCURRENCY, 5)
         self.assertLessEqual(IMAGE_DOWNLOAD_BATCH_SIZE, IMAGE_DOWNLOAD_CONCURRENCY)
         self.assertLessEqual(IMAGE_DOWNLOAD_BATCH_SIZE, 100)
         self.assertGreater(IMAGE_ALL_FAIL_CHECK_COUNT, IMAGE_DOWNLOAD_BATCH_SIZE)
@@ -30,7 +29,7 @@ class ScraperImageSafetyTests(unittest.TestCase):
         self.assertEqual(_parse_retry_after("45"), 45)
         self.assertIsNone(_parse_retry_after(None))
 
-    def test_concrete_size_format_generates_larger_variants_and_keeps_source_size(self):
+    def test_concrete_size_format_uses_source_size_without_size_guesses(self):
         scraper = RogersRoofingScraper()
         variants = scraper._get_image_url_variants(
             "x375-015-1791589213355.png.webp",
@@ -40,27 +39,19 @@ class ScraperImageSafetyTests(unittest.TestCase):
         self.assertEqual(
             variants,
             [
-                "https://img.chadsflooring.bz/products/x950-015-1791589213355.png.webp",
-                "https://img.chadsflooring.bz/products/x750-015-1791589213355.png.webp",
-                "https://img.chadsflooring.bz/products/x450-015-1791589213355.png.webp",
-                "https://img.chadsflooring.bz/products/x400-015-1791589213355.png.webp",
                 "https://img.chadsflooring.bz/products/x375-015-1791589213355.png.webp",
-                "https://img.chadsflooring.bz/products/x325-015-1791589213355.png.webp",
-                "https://img.chadsflooring.bz/products/x300-015-1791589213355.png.webp",
                 "https://img.chadsflooring.bz/products/x375-015-1791589213355.webp",
             ],
         )
 
-    def test_original_url_is_final_fallback_after_size_variants(self):
+    def test_concrete_size_original_url_is_tried_before_extension_fallback(self):
         scraper = RogersRoofingScraper()
         variants = scraper._get_image_url_variants(
             "x375-product.jpg.webp",
             "/products/",
         )
 
-        self.assertGreater(len(variants), 1)
-        self.assertIn("https://img.chadsflooring.bz/products/x375-product.jpg.webp", variants)
-        self.assertIn("x950-product.jpg.webp", variants[0])
+        self.assertEqual(variants[0], "https://img.chadsflooring.bz/products/x375-product.jpg.webp")
         self.assertEqual(variants[-1], "https://img.chadsflooring.bz/products/x375-product.webp")
 
     def test_sizeless_source_tries_original_first_then_quality_guesses(self):
@@ -161,8 +152,6 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.responses = [
                     Response(404, "text/html"),
-                    Response(404, "text/html"),
-                    Response(404, "text/html"),
                     Response(200, "image/webp", b"rescued" * 200),
                 ]
                 self.requested = []
@@ -186,7 +175,7 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(error)
         self.assertFalse(rate_limited)
         self.assertIsNone(retry_after)
-        self.assertEqual(len(client.requested), 4)
+        self.assertEqual(len(client.requested), 2)
 
     async def test_fetch_image_variants_reports_retry_after(self):
         class Response:
@@ -262,15 +251,13 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(fetched), expected_count)
 
-    async def test_waits_after_image_host_returns_429_then_continues(self):
+    async def test_image_host_429_defers_remaining_images_without_waiting(self):
         groups = [{"imgs": {"main": f"x750-image{index}.webp"}} for index in range(200)]
         fetched = []
 
         async def fake_fetch(_client, variants, original_url=None):
             fetched.append(variants[0])
-            if len(fetched) <= IMAGE_DOWNLOAD_BATCH_SIZE:
-                return None, variants[0], "429", True, 45
-            return b"image-bytes" * 60, variants[0], None, False, None
+            return None, variants[0], "429", True, 45
 
         scraper = RogersRoofingScraper()
 
@@ -282,14 +269,18 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
                 "scraper._fetch_image_variants", side_effect=fake_fetch
             ), patch("scraper.asyncio.sleep", new_callable=AsyncMock) as sleep:
                 await scraper._download_images(None, groups, "/uploads/products/")
-                sleep.assert_any_await(300)
-                self.assertFalse(
-                    os.path.exists(os.path.join(temp_dir, "image_rate_limit.json"))
-                )
+                sleep.assert_not_awaited()
+                with open(
+                    os.path.join(temp_dir, "image_rate_limit.json"),
+                    "r",
+                    encoding="utf-8",
+                ) as state_file:
+                    cooldown_state = json.load(state_file)
 
-        self.assertEqual(len(fetched), 200)
+        self.assertEqual(len(fetched), IMAGE_DOWNLOAD_BATCH_SIZE)
+        self.assertEqual(cooldown_state["max_concurrency"], 2)
 
-    async def test_waits_out_saved_image_cooldown_before_downloading(self):
+    async def test_saved_image_cooldown_defers_without_waiting_or_requesting(self):
         groups = [{"imgs": {"main": "x750-after-cooldown.webp"}}]
         fetch = AsyncMock(
             return_value=(
@@ -320,14 +311,13 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             ) as sleep:
                 await scraper._download_images(None, groups, "/products/")
 
-            wait_duration = sleep.await_args.args[0]
-            self.assertGreater(wait_duration, 0)
-            self.assertLessEqual(wait_duration, 30)
-            self.assertFalse(os.path.exists(cooldown_path))
+            sleep.assert_not_awaited()
+            self.assertTrue(os.path.exists(cooldown_path))
 
-        fetch.assert_awaited_once()
+        fetch.assert_not_awaited()
+        self.assertEqual(groups[0]["imgs"]["main"], "x750-after-cooldown.webp")
 
-    async def test_repeated_429s_reduce_concurrency_and_end_the_image_pass(self):
+    async def test_429_reduces_concurrency_and_ends_the_image_pass(self):
         groups = [{"imgs": {"main": f"x750-limited{index}.webp"}} for index in range(100)]
         fetched = []
         batch_max_concurrency = {}
@@ -361,13 +351,54 @@ class ScraperImageBatchTests(unittest.IsolatedAsyncioTestCase):
             with open(cooldown_path, "r", encoding="utf-8") as state_file:
                 cooldown_state = json.load(state_file)
 
-        self.assertEqual(len(fetched), 3 * IMAGE_DOWNLOAD_BATCH_SIZE)
-        self.assertEqual(batch_max_concurrency, {0: 10, 1: 5, 2: 2})
-        self.assertEqual(
-            [call.args[0] for call in sleep.await_args_list],
-            [300, 600],
-        )
+        self.assertEqual(len(fetched), IMAGE_DOWNLOAD_BATCH_SIZE)
+        self.assertEqual(batch_max_concurrency, {0: 5})
+        sleep.assert_not_awaited()
+        self.assertEqual(cooldown_state["max_concurrency"], 2)
+
+    async def test_retry_after_expiry_keeps_lower_concurrency_and_increases_backoff(self):
+        groups = [{"imgs": {"main": f"x750-limited{index}.webp"}} for index in range(10)]
+        active_requests = 0
+        max_active_requests = 0
+        real_sleep = asyncio.sleep
+        scraper = RogersRoofingScraper()
+
+        async def fake_fetch(_client, variants, original_url=None):
+            nonlocal active_requests, max_active_requests
+            active_requests += 1
+            max_active_requests = max(max_active_requests, active_requests)
+            await real_sleep(0)
+            active_requests -= 1
+            return None, variants[0], "429", True, None
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            legacy_dir = os.path.join(temp_dir, "legacy")
+            cooldown_path = os.path.join(temp_dir, "image_rate_limit.json")
+            with open(cooldown_path, "w", encoding="utf-8") as state_file:
+                json.dump(
+                    {
+                        "retry_after_until": time.time() - 1,
+                        "consecutive_rate_limits": 1,
+                        "max_concurrency": 2,
+                    },
+                    state_file,
+                )
+            with patch("scraper.DATA_DIR", temp_dir), patch(
+                "scraper.LEGACY_IMAGE_CACHE_DIR", legacy_dir
+            ), patch("scraper.IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS", 0), patch(
+                "scraper._fetch_image_variants", side_effect=fake_fetch
+            ):
+                await scraper._download_images(None, groups, "/products/")
+
+            with open(cooldown_path, "r", encoding="utf-8") as state_file:
+                cooldown_state = json.load(state_file)
+
+        self.assertEqual(max_active_requests, 2)
         self.assertEqual(cooldown_state["max_concurrency"], 1)
+        self.assertGreaterEqual(
+            cooldown_state["retry_after_until"],
+            time.time() + 599,
+        )
 
     async def test_downloaded_images_persist_and_are_reused(self):
         group = [{"imgs": {"main": "x750-persistent-image.webp"}}]

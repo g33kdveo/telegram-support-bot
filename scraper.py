@@ -168,13 +168,12 @@ IMAGE_PATH_PREFIX = "/products/"
 IMAGE_SIZE = 450
 IMAGE_SIZE_VARIANTS = [950, 750, 450, 400, 375, 325, 300, 250, 225, 178, 80]
 IMAGE_MIN_SIZE = 300  # Minimum acceptable image size to prevent tiny fallbacks
-IMAGE_DOWNLOAD_BATCH_SIZE = 10
-IMAGE_DOWNLOAD_CONCURRENCY = 10
+IMAGE_DOWNLOAD_BATCH_SIZE = 5
+IMAGE_DOWNLOAD_CONCURRENCY = 5
 IMAGE_DOWNLOAD_BATCH_DELAY_SECONDS = 0.25
 IMAGE_FETCH_TIMEOUT = httpx.Timeout(connect=3, read=8, write=10, pool=3)
 IMAGE_ALL_FAIL_CHECK_COUNT = 75
 RATE_LIMIT_FALLBACK_SECONDS = 300
-MAX_IMAGE_RATE_LIMITS_PER_RUN = 3
 SCRAPE_BROWSER_MAX_ATTEMPTS = 2
 
 
@@ -642,29 +641,16 @@ class RogersRoofingScraper:
         return f"{IMAGE_CDN_BASE_URL}/{normalized_path}"
     
     def _get_image_url_variants(self, img_val, img_prefix):
-        """Ordered URL candidates: quality-first, with original-name and extension failsafes."""
+        """Preserve concrete source sizes and add fallbacks for size-less image names."""
         if not isinstance(img_val, str) or not img_val:
             return []
 
         original_url = self._resolve_image_url(img_val, img_prefix, size=None)
         has_size_token = bool(re.search(r'(?i)(?:^|/)x\d+-', img_val.strip()))
 
-        variants = []
-        if has_size_token:
-            # The source names a concrete file size; the CDN usually generates larger
-            # derivatives, so try high quality first and keep the original as fallback.
-            for size in IMAGE_SIZE_VARIANTS:
-                if size >= IMAGE_MIN_SIZE:
-                    url = self._resolve_image_url(img_val, img_prefix, size)
-                    if url:
-                        variants.append(url)
-            if original_url:
-                variants.append(original_url)
-        else:
-            # No size token: the source URL is authoritative, so try it first, then
-            # guess high-quality size variants in case the CDN only stores resized files.
-            if original_url:
-                variants.append(original_url)
+        variants = [original_url] if original_url else []
+        if not has_size_token:
+            # Only placeholder URLs get size guesses; concrete source sizes stay intact.
             for size in IMAGE_SIZE_VARIANTS:
                 if size >= IMAGE_MIN_SIZE:
                     url = self._resolve_image_url(img_val, img_prefix, size)
@@ -691,7 +677,7 @@ class RogersRoofingScraper:
 
         print(f"\n--- DOWNLOADING IMAGES ---")
 
-        # Build URL variant mapping (template -> list of variants from largest to smallest)
+        # Build URL variant mapping (template -> ordered candidate URLs)
         url_variants_map = {}
         
         for g in groups:
@@ -744,10 +730,10 @@ class RogersRoofingScraper:
             failed = 0
             total = len(items)
             start_time = time.time()
-            paused_seconds = 0.0
             rate_limited = False
+            deferred = False
+            processed = 0
             consecutive_rate_limits = 0
-            rate_limit_events = 0
             download_concurrency = IMAGE_DOWNLOAD_CONCURRENCY
             first_failure = None
 
@@ -794,12 +780,10 @@ class RogersRoofingScraper:
             if cooldown_remaining > 0:
                 print(
                     f"  Image source cooldown active for {cooldown_remaining:.0f}s; "
-                    "waiting before resuming uncached images."
+                    "deferring uncached images until the next catalog run."
                 )
-                await asyncio.sleep(cooldown_remaining)
-                paused_seconds += cooldown_remaining
-            else:
-                consecutive_rate_limits = 0
+                rate_limited = True
+                deferred = True
 
             semaphore = asyncio.Semaphore(download_concurrency)
             if not rate_limited:
@@ -860,10 +844,7 @@ class RogersRoofingScraper:
                                         )
 
                         processed = min(i + len(batch), total)
-                        elapsed = max(
-                            0.001,
-                            time.time() - start_time - paused_seconds,
-                        )
+                        elapsed = time.time() - start_time
                         rate = processed / elapsed if elapsed > 0 else 0
                         remaining = (total - processed) / rate if rate > 0 else 0
                         print(
@@ -873,7 +854,7 @@ class RogersRoofingScraper:
                         if first_failure:
                             print(f"  First image request failure: {first_failure}")
                         if rate_limited:
-                            rate_limit_events += 1
+                            deferred = True
                             consecutive_rate_limits += 1
                             download_concurrency = max(1, download_concurrency // 2)
                             semaphore = asyncio.Semaphore(download_concurrency)
@@ -896,23 +877,12 @@ class RogersRoofingScraper:
                                     )
                             except OSError as error:
                                 print(f"⚠️ Could not save image rate-limit state: {error}")
-                            if rate_limit_events >= MAX_IMAGE_RATE_LIMITS_PER_RUN:
-                                print(
-                                    f"  Repeated image rate limits; saved a {retry_delay:.0f}s "
-                                    "cooldown and ending this image pass."
-                                )
-                                break
                             print(
-                                f"  Image source returned HTTP 429; pausing requests for "
-                                f"{retry_delay:.0f}s and reducing concurrency to "
-                                f"{download_concurrency}."
+                                f"  Image source returned HTTP 429; ending this image pass, "
+                                f"saving a {retry_delay:.0f}s cooldown, and reducing "
+                                f"concurrency to {download_concurrency}."
                             )
-                            if processed >= total:
-                                break
-                            await asyncio.sleep(retry_delay)
-                            paused_seconds += retry_delay
-                            rate_limited = False
-                            continue
+                            break
                         consecutive_rate_limits = 0
                         if downloaded == 0 and processed >= IMAGE_ALL_FAIL_CHECK_COUNT:
                             print(
@@ -931,10 +901,17 @@ class RogersRoofingScraper:
                 except OSError as error:
                     print(f"⚠️ Could not clear image rate-limit state: {error}")
 
-            self._log(
-                f"Image downloads finished: {downloaded} downloaded, {failed} failed, "
-                f"{time.time() - start_time:.1f}s"
-            )
+            if deferred:
+                self._log(
+                    f"Image downloads deferred: {max(0, total - processed)} uncached images "
+                    f"remain; {downloaded} downloaded, {failed} failed, "
+                    f"{time.time() - start_time:.1f}s"
+                )
+            else:
+                self._log(
+                    f"Image downloads finished: {downloaded} downloaded, {failed} failed, "
+                    f"{time.time() - start_time:.1f}s"
+                )
         elif not url_map:
             print("  No images to download")
         else:
