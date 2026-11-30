@@ -779,7 +779,7 @@
         const catSet = new Set();
         rawData.forEach(g => { if (g.cat) catSet.add(g.cat); });
 
-        CATEGORIES = ["Explore"];
+        CATEGORIES = ["Explore", "Value"];
         PREFERRED_ORDER.forEach(c => {
             if (catSet.has(c)) {
                 CATEGORIES.push(c);
@@ -808,6 +808,7 @@
 
     function selectCategory(cat) {
         selectedCategory = cat;
+        if (cat === 'Value') selectedBrand = null;
         renderCategories();
         render();
     }
@@ -1014,7 +1015,9 @@
                 return;
             }
 
-            if (!hasBrandFilter && !hasSearch && selectedCategory !== 'Explore' && group.cat !== selectedCategory) {
+            if (selectedCategory === 'Value') {
+                if (group.brand !== 'Value') return;
+            } else if (!hasBrandFilter && !hasSearch && selectedCategory !== 'Explore' && group.cat !== selectedCategory) {
                 return;
             }
 
